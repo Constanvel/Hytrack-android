@@ -1,5 +1,7 @@
 package com.constanvel.hytracl
 
+import android.content.Context
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Calendar
 import java.util.Locale
@@ -8,8 +10,10 @@ import java.util.Locale
  * The app's own data, in place of the Laravel API: accounts, data pasien, riwayat and Family
  * Companion invitations, with the web's rules and messages (PatientRecords, SignupVerification,
  * CompanionInvitations, VisitView). Seeded like DatabaseSeeder; it lives for the app process,
- * like [Demo]'s visit state. Several accounts can sign in on one device, so a companion account
- * follows the visit of the patient who invited it.
+ * like [Demo]'s visit state, except data pasien: [open] keeps each account's records in the
+ * device's SharedPreferences, so they outlive a restart with no server (gone on uninstall or
+ * "Hapus data"). Several accounts can sign in on one device, so a companion account follows the
+ * visit of the patient who invited it.
  */
 object Local {
     /** A refused action: Laravel's message, and per-field messages for a form. */
@@ -46,6 +50,13 @@ object Local {
     private val accounts = mutableListOf<Account>()
     private val shares = mutableListOf<Share>()
 
+    /** Where data pasien is kept between launches: SharedPreferences on a device, a variable in tests. */
+    class Store(val read: () -> String?, val write: (String) -> Unit)
+
+    private var store: Store? = null
+    /** Mode prototype's invented accounts are never written over the saved ones. */
+    private var isolated = false
+
     var current: Account? = null
         private set
 
@@ -74,6 +85,7 @@ object Local {
         val keptShares = shares.toList()
         val keptIds = ids
         val signedIn = current
+        isolated = true
         accounts.clear()
         shares.clear()
         ids = 0
@@ -86,7 +98,76 @@ object Local {
             shares += keptShares
             ids = keptIds
             current = signedIn
+            isolated = false
         }
+    }
+
+    /** Called once at app start ([HytrackApp]): loads the data pasien saved on this device. */
+    fun open(context: Context) {
+        if (store != null) return
+        val prefs = context.applicationContext.getSharedPreferences("data-pasien", Context.MODE_PRIVATE)
+        useStore(Store({ prefs.getString("records", null) }, { prefs.edit().putString("records", it).apply() }))
+    }
+
+    internal fun useStore(store: Store?) {
+        this.store = store
+        load()
+    }
+
+    /** A fresh launch, for unit tests: the seeded accounts, then whatever [store] kept. */
+    internal fun relaunch() {
+        accounts.clear()
+        shares.clear()
+        ids = 0
+        current = null
+        isolated = false
+        seedAccounts()
+        load()
+    }
+
+    /** Puts the saved records back on the seeded accounts, keyed by the account's phone. */
+    private fun load() {
+        val saved = store?.read()?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return
+        ids = maxOf(ids, saved.optInt("ids"))
+        val kept = saved.optJSONObject("accounts") ?: return
+        accounts.forEach { a ->
+            val entry = kept.optJSONObject(a.phone) ?: return@forEach
+            entry.optJSONObject("self")?.let { fill(a.self, it) }
+            val family = entry.optJSONArray("family") ?: return@forEach
+            a.family.clear()
+            for (i in 0 until family.length()) {
+                val r = family.optJSONObject(i) ?: continue
+                a.family += fill(Record(r.getInt("id"), r.getString("name"), null), r)
+            }
+        }
+    }
+
+    private fun fill(r: Record, from: JSONObject) = r.apply {
+        name = from.str("name") ?: name
+        phone = from.str("phone")
+        birthDate = from.str("birthDate")
+        gender = from.str("gender")
+        address = from.str("address")
+        city = from.str("city")
+        postalCode = from.str("postalCode")
+    }
+
+    private fun stored(r: Record) = JSONObject()
+        .put("id", r.id)
+        .put("name", r.name)
+        .put("phone", r.phone ?: JSONObject.NULL)
+        .put("birthDate", r.birthDate ?: JSONObject.NULL)
+        .put("gender", r.gender ?: JSONObject.NULL)
+        .put("address", r.address ?: JSONObject.NULL)
+        .put("city", r.city ?: JSONObject.NULL)
+        .put("postalCode", r.postalCode ?: JSONObject.NULL)
+
+    /** Writes every account's records after each change; not in Mode prototype. */
+    private fun save() {
+        val target = store?.takeIf { !isolated } ?: return
+        val kept = JSONObject()
+        accounts.forEach { a -> kept.put(a.phone, JSONObject().put("self", stored(a.self)).put("family", JSONArray(a.family.map(::stored)))) }
+        target.write(JSONObject().put("ids", ids).put("accounts", kept).toString())
     }
 
     /** "•••• 0842": the end of the medical record number, for a patient with an account here. */
@@ -248,6 +329,7 @@ object Local {
         saved.address = v["address"]
         saved.city = v["city"]
         saved.postalCode = v["postal_code"]?.takeIf { it.isNotEmpty() }
+        save()
         return record(saved)
     }
 
@@ -255,6 +337,7 @@ object Local {
         val a = account()
         if (a.self.id == id) throw Refused("Data pasien pemilik akun tidak dapat dihapus.")
         a.family.removeAll { it.id == id }
+        save()
     }
 
     // Riwayat (VisitView::history) ------------------------------------------------------

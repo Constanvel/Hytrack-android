@@ -52,6 +52,8 @@ dependencies {
     implementation(libs.material)
     implementation(libs.zxing.android.embedded)
     testImplementation(libs.junit)
+    // The real org.json for unit tests: Android's own is a stub off the device.
+    testImplementation(libs.org.json)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(libs.androidx.junit)
 }
